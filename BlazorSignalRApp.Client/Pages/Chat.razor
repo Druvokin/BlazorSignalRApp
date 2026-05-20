@@ -1,0 +1,174 @@
+﻿@page "/chat"
+@rendermode InteractiveWebAssembly
+@using Microsoft.AspNetCore.SignalR.Client
+@inject NavigationManager Navigation
+@implements IAsyncDisposable
+@using BlazorSignalRApp.Client.Models
+
+<PageTitle>Chat</PageTitle>
+
+<div class="form-group">
+    <label>
+        User:
+        <input @bind="userInput" />
+    </label>
+</div>
+<div class="form-group">
+    <label>
+        Message:
+        <input @bind="messageInput"
+               @oninput="NotifyTyping"
+               size="50" />
+    </label>
+</div>
+<button @onclick="Send" disabled="@(!IsConnected)">Send</button>
+
+<hr>
+
+<ul id="messagesList">
+    @foreach (var message in messages)
+    {
+        <li>
+            <strong>@message.User:</strong>
+            @message.Message
+            <small style ="color:gray;">
+                (@message.Timestamp.ToLocalTime().ToString("HH:mm:ss"))
+            </small>
+
+            @if (message.IsRead)
+            {
+                <span style="color:green;">
+                    ✓ Read by @message.ReadBy
+                </span>
+            }
+        </li>
+    }
+</ul>
+
+@if (isTyping)
+{
+    <p><em>@typingUser is typing...</em></p>
+}
+
+
+@code {
+    private HubConnection? hubConnection;
+    private List<ChatMessage> messages = [];
+    private string? userInput;
+    private string? messageInput;
+    private bool isTyping;
+    private string? typingUser;
+    private Timer? typingTimer;
+    private DateTime lastTypingNotification = DateTime.MinValue;
+
+    protected override async Task OnInitializedAsync()
+    {
+        hubConnection = new HubConnectionBuilder()
+            .WithUrl(Navigation.ToAbsoluteUri("/chathub"))
+            .Build();
+
+        hubConnection.On<Guid, string, string, DateTime>(
+            "ReceiveMessage",
+            async (id, user, message, timestamp) =>
+    {
+        messages.Add(new ChatMessage
+            {
+                Id = id,
+                User = user,
+                Message = message,
+                Timestamp = timestamp
+            });
+
+        // Auto-read
+        if (user != userInput)
+        {
+            await hubConnection.SendAsync(
+                "ReadMessage",
+                id,
+                userInput);
+        }
+
+            InvokeAsync(StateHasChanged);
+    });
+        
+        hubConnection.On<string>("UserTyping", (user) =>
+        {
+            typingUser = user;
+            isTyping = true;
+
+            InvokeAsync(StateHasChanged);
+
+            // Reset timer
+            typingTimer?.Dispose();
+
+            typingTimer = new Timer(_ =>
+            {
+                isTyping = false;
+
+                InvokeAsync(StateHasChanged);
+
+            }, null, 2000, Timeout.Infinite);
+        });
+
+        hubConnection.On<Guid, string>(
+            "MessageRead",
+            (messageId, readByUser) =>
+        {
+            var msg = messages.FirstOrDefault(m => m.Id == messageId);
+
+            if (msg is not null)
+            {
+                msg.IsRead = true;
+                msg.ReadBy = readByUser;
+            }
+
+            InvokeAsync(StateHasChanged);
+        });
+
+        await hubConnection.StartAsync();
+    }
+
+    private async Task NotifyTyping(ChangeEventArgs e)
+    {
+        messageInput = e.Value?.ToString();
+
+        // Prevent spam
+        if ((DateTime.Now - lastTypingNotification).TotalSeconds < 1)
+            return;
+
+        lastTypingNotification = DateTime.Now;
+
+        if (hubConnection is not null)
+        {
+            await hubConnection.SendAsync(
+                "NotifyTyping",
+                userInput);
+        }
+    }
+
+
+    private async Task Send()
+    {
+        if (hubConnection is not null)
+        {
+            var messageId = Guid.NewGuid();
+
+            await hubConnection.SendAsync(
+                "SendMessage",
+                messageId,
+                userInput,
+                messageInput);
+        }
+    }
+
+    public bool IsConnected =>
+        hubConnection?.State == HubConnectionState.Connected;
+
+    public async ValueTask DisposeAsync()
+    {
+        if (hubConnection is not null)
+        {
+            await hubConnection.DisposeAsync();
+        }
+    }
+}
